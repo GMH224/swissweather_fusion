@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Optional
 
+from .http_limits import read_json
+
 _LOGGER = logging.getLogger(__name__)
 
 BASE_URL = "https://forecast.meteonomiqs.com/v4_0"
@@ -361,7 +363,7 @@ class MeteonomiqsClient:
             url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
         ) as resp:
             resp.raise_for_status()
-            payload = await resp.json()
+            payload = await read_json(resp)
         return parse_nowcast_response(payload)
 
     async def async_fetch_hourly_forecast(
@@ -375,5 +377,5 @@ class MeteonomiqsClient:
             url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
         ) as resp:
             resp.raise_for_status()
-            payload = await resp.json()
+            payload = await read_json(resp)
         return parse_hourly_forecast(payload)

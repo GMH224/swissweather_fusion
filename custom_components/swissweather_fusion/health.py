@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
+from .redaction import redact_error_text
+
 # HTTP status codes that mean "the credential itself is the problem", not
 # "something transient went wrong". Kept as a simple set rather than
 # depending on aiohttp's exception types directly, so this module has zero
@@ -75,11 +77,16 @@ class SourceHealth:
         """
         kind = classify_exception(err)
         now = datetime.now(timezone.utc)
+        # v0.4.1 (SWF-SEC-002): these two strings become sensor states and
+        # are kept in the recorder history. aiohttp puts the request URL,
+        # with any API key and the home coordinates, into str(err), so the
+        # text is redacted here, once, for every source.
+        text = redact_error_text(str(err))
         if kind == "auth":
-            self.last_auth_error = str(err)
+            self.last_auth_error = text
             self.last_auth_error_time = now
         else:
-            self.last_data_error = str(err)
+            self.last_data_error = text
             self.last_data_error_time = now
         self.consecutive_failures += 1
         if duration_ms is not None:

@@ -58,7 +58,7 @@ def test_hacs_minimum_is_the_supported_baseline():
     hacs = json.loads((root / "hacs.json").read_text())
     assert hacs["homeassistant"] == "2026.10.0"
     manifest = json.loads((root / "custom_components/swissweather_fusion/manifest.json").read_text())
-    assert manifest["version"] == "0.4.0"
+    assert tuple(int(x) for x in manifest["version"].split(".")) >= (0, 4, 0)
 
 
 # ---------------------------------------------------------------------------

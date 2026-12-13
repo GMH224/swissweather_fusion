@@ -1,7 +1,7 @@
 {
   "domain": "swissweather_fusion",
   "name": "SwissWeather Fusion",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "codeowners": [
     "@fusion-project-maintainers"
   ],
@@ -10,7 +10,7 @@
   "issue_tracker": "https://github.com/swissweather-fusion/swissweather-fusion/issues",
   "iot_class": "cloud_polling",
   "requirements": [
-    "h5py>=3.10.0",
+    "h5py>=3.16.0",
     "pyproj>=3.6.0"
   ],
   "dependencies": [],

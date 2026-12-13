@@ -245,3 +245,55 @@ def redact_diagnostic_payload(
         return json.loads(coordinate_redacted)
     except (TypeError, ValueError):
         return coordinate_redacted
+
+
+# v0.4.1 (SWF-SEC-002): error text that ends up somewhere other than the
+# diagnostics export.
+#
+# Everything above protects the DIAGNOSTICS DOWNLOAD. The v0.4.0 security
+# review found a second place the same text lands: SourceHealth stores
+# str(err) as the state of the "<source>: last auth error" and "last data
+# error" sensors. aiohttp's ClientResponseError puts the full request URL
+# into str(err), and meteoblue and the commercial Open-Meteo host carry
+# the API key in that URL as `apikey=...`, next to the home latitude and
+# longitude. A single 401, 429 or 500 therefore wrote the key in clear
+# text into a sensor state, and from there into the recorder history that
+# every Home Assistant user can read. The coordinators already redacted
+# the same text for the log (v0.1.24, P1-03); the health record received
+# the raw exception.
+#
+# Matched by SHAPE, not by value: this runs where no configuration is in
+# reach (SourceHealth knows nothing about keys or coordinates), and a
+# shape rule also covers a key a future client adds under a known name.
+_SENSITIVE_PARAM_NAMES = (
+    "apikey|api_key|api-key|key|token|access_token|refresh_token|"
+    "client_secret|client_id|secret|password|passwd|auth|authorization|"
+    "consumer_key|consumer_secret"
+)
+# name=value in a query string or form body, and "name": "value" or
+# 'name': 'value' in a JSON or Python repr.
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)(?P<pre>(?<![A-Za-z0-9_])[\"']?(?:" + _SENSITIVE_PARAM_NAMES + r")[\"']?\s*[=:]\s*[\"']?)"
+    r"(?P<value>[^&\s\"',;}\])]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_COORDINATE_PARAM_RE = re.compile(
+    r"(?i)(?P<pre>(?<![A-Za-z0-9_])(?:lat|lon|lng|latitude|longitude)=)"
+    r"(?P<value>[-+]?\d+(?:\.\d+)?)"
+)
+# Coordinates as consecutive path segments, e.g. Meteonomiqs'
+# /forecast/<lat>/<lon>/hourly.
+_COORDINATE_PATH_RE = re.compile(
+    r"/[-+]?\d{1,3}\.\d{2,10}/[-+]?\d{1,3}\.\d{2,10}(?=/|\b|$)"
+)
+
+
+def redact_error_text(text: str) -> str:
+    """Remove credentials and coordinates from free-form error text."""
+    # Bearer/Basic first: otherwise "Authorization: Bearer <token>" would
+    # have only the word "Bearer" replaced by the name=value rule.
+    text = _BEARER_RE.sub(lambda m: m.group(1) + " [SECRET_REDACTED]", text)
+    text = _SENSITIVE_PARAM_RE.sub(lambda m: m.group("pre") + "[SECRET_REDACTED]", text)
+    text = _COORDINATE_PARAM_RE.sub(lambda m: m.group("pre") + "[COORDINATE_REDACTED]", text)
+    text = _COORDINATE_PATH_RE.sub("/[COORDINATE_REDACTED]/[COORDINATE_REDACTED]", text)
+    return redact_coordinate_pairs(text)

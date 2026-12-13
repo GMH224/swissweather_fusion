@@ -30,6 +30,8 @@ from ..fingerprint import compute_content_fingerprint
 
 import logging
 
+from .http_limits import read_json
+
 _LOGGER = logging.getLogger(__name__)
 
 FREE_HOST = "api.open-meteo.com"
@@ -589,7 +591,7 @@ class OpenMeteoClient:
                 # briefly unavailable". A non-JSON 400 body used to escape
                 # as an unrelated JSON decode error.
                 try:
-                    error_payload = await resp.json()
+                    error_payload = await read_json(resp)
                 except Exception:  # noqa: BLE001 - body is optional detail
                     error_payload = {}
                 reason = (
@@ -600,7 +602,7 @@ class OpenMeteoClient:
                     f"Open-Meteo rejected the request: {reason or 'HTTP 400'}"
                 )
             resp.raise_for_status()
-            payload = await resp.json()
+            payload = await read_json(resp)
         return parse_forecast_response(payload)
 
     async def async_fetch_elevation(
@@ -613,7 +615,7 @@ class OpenMeteoClient:
             url, timeout=aiohttp.ClientTimeout(total=30)
         ) as resp:
             resp.raise_for_status()
-            payload = await resp.json()
+            payload = await read_json(resp)
         return parse_elevation_response(payload)
 
     async def async_fetch_model_metadata(
@@ -660,7 +662,7 @@ class OpenMeteoClient:
                         source, resp.status,
                     )
                     return None
-                payload = await resp.json(content_type=None)
+                payload = await read_json(resp, content_type=None)
         except Exception as err:  # noqa: BLE001 - see docstring
             _LOGGER.debug(
                 "Open-Meteo metadata fetch for %s failed (%s); "

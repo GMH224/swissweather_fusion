@@ -107,7 +107,7 @@ from .const import (
     UPWIND_POINT_LABELS,
 )
 from .models import model_b
-from .redaction import redact_secret_values
+from .redaction import redact_error_text, redact_secret_values
 from . import provider_validation, unit_conversion
 from .forecast_parameters import RADIATION_TRIPLES
 from .storage.db import SwissWeatherDB
@@ -718,7 +718,9 @@ class SrfCoordinator(DataUpdateCoordinator):
                     err.status,
                     err,
                 )
-            raise UpdateFailed(f"SRF fetch failed ({kind} error): {err}") from None
+            raise UpdateFailed(
+                f"SRF fetch failed ({kind} error): {redact_error_text(str(err))}"
+            ) from None
         duration_ms = (time.monotonic() - start) * 1000
         self.health.record_success(duration_ms=duration_ms)
 
@@ -1116,10 +1118,15 @@ class CombiPrecipCoordinator(DataUpdateCoordinator):
             # coordinators' (120s vs 60s) since this is the one client
             # downloading an actual binary file plus running an
             # executor-wrapped HDF5 parse, not just a small JSON response.
+            #
+            # v0.4.1 (SWF-SEC-001): the parse now runs in a separate
+            # process with its own 25 s limit (clients/radar_hdf5_worker.py),
+            # so a corrupt file can no longer crash or freeze Home
+            # Assistant. The executor job only waits for that process.
             async with asyncio.timeout(120):
                 data = await self._client.async_fetch_latest_bytes()
                 values = await self.hass.async_add_executor_job(
-                    self._client.write_temp_and_extract, data
+                    self._client.extract_from_bytes, data
                 )
         except Exception as err:  # noqa: BLE001
             self.health.record_error(err, duration_ms=(time.monotonic() - start) * 1000)
@@ -1127,7 +1134,9 @@ class CombiPrecipCoordinator(DataUpdateCoordinator):
                 self._diagnostics.record(
                     source="combiprecip", event_type="poll_failure", detail=str(err)
                 )
-            raise UpdateFailed(f"CombiPrecip fetch failed: {err}") from err
+            raise UpdateFailed(
+                f"CombiPrecip fetch failed: {redact_error_text(str(err))}"
+            ) from err
         # v0.2.2 (SWF-021-006): success is recorded only after the row is
         # durably stored — see the comment at the write below.
         # Only the "local" point goes into radar_observations (const.py
@@ -1842,7 +1851,9 @@ class MeteonomiqsCoordinator(DataUpdateCoordinator):
             # health.record_error(), which already ran earlier in this
             # same call chain inside the fetch methods — calling it again
             # here would double-count the failure in diagnostics.
-            _LOGGER.error("Meteonomiqs keep-alive call failed: %s", err)
+            _LOGGER.error(
+                "Meteonomiqs keep-alive call failed: %s", redact_error_text(str(err))
+            )
             if classify_exception(err) == "auth":
                 raise ConfigEntryAuthFailed(
                     "Meteonomiqs authentication failed"
@@ -4294,7 +4305,7 @@ class WetterAlarmCoordinator(DataUpdateCoordinator):
                     detail=str(err)[:200],
                 )
             raise UpdateFailed(
-                f"Wetter-Alarm fetch failed ({kind} error): {err}"
+                f"Wetter-Alarm fetch failed ({kind} error): {redact_error_text(str(err))}"
             ) from None
 
         # Dedup on the raw alarm list. Most polls return an unchanged
@@ -4478,7 +4489,8 @@ class ReferenceStationCoordinator(DataUpdateCoordinator):
                     detail=str(err)[:200],
                 )
             raise UpdateFailed(
-                f"MeteoSwiss reference station fetch failed ({kind} error): {err}"
+                f"MeteoSwiss reference station fetch failed ({kind} error): "
+                f"{redact_error_text(str(err))}"
             ) from None
 
         self.health.record_success(duration_ms=(time.monotonic() - start) * 1000)

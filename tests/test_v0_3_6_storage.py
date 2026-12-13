@@ -562,7 +562,11 @@ def test_retention_defers_purge_and_starts_maintenance(db, monkeypatch):
     legacy_rows(db)
     hass = LoopHass()
     c = coord.RetentionCoordinator(hass, db, purge_days=90)
-    monkeypatch.setattr(c, "MAINTENANCE_START_DELAY_SECONDS", 0.0)
+    # v0.4.1: 1 s, not 0. With no delay the maintenance could finish
+    # before the second cycle below on a loaded machine; that cycle then
+    # (correctly) ran the purge itself and the count was 2. The test
+    # needs the maintenance still running at that point.
+    monkeypatch.setattr(c, "MAINTENANCE_START_DELAY_SECONDS", 1.0)
     monkeypatch.setattr(c, "MAINTENANCE_PAUSE_SECONDS", 0.0)
     purged = []
     real_purge = db.purge_older_than

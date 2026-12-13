@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from tests.http_fakes import FakeHTTPResponse
+
 from swissweather_fusion.clients import srf
 
 
@@ -479,27 +481,16 @@ import asyncio
 import json as _json
 
 
-class _FakeResponse:
+class _FakeResponse(FakeHTTPResponse):
+    """v0.4.1: body-based (see tests/http_fakes.py), so the client is
+    exercised through the bounded reader it really uses."""
+
     def __init__(self, *, status: int, json_body: dict, text_body: str = None):
-        self.status = status
-        self._json_body = json_body
-        self._text_body = text_body if text_body is not None else _json.dumps(json_body)
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self):
-        return self._json_body
-
-    async def text(self):
-        return self._text_body
-
-    def raise_for_status(self):
-        if self.status >= 400:
-            raise RuntimeError(f"HTTP {self.status}")
+        super().__init__(
+            status=status,
+            body=text_body if text_body is not None else _json.dumps(json_body),
+            content_type="application/json" if text_body is None else "text/plain",
+        )
 
 
 class _FakeSession:

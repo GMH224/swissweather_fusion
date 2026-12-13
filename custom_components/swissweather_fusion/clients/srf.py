@@ -29,6 +29,8 @@ from typing import Any, Optional
 
 import aiohttp
 
+from .http_limits import read_json, read_text
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -631,7 +633,7 @@ class SrfClient:
                 TOKEN_URL, headers=headers, timeout=timeout
             ) as resp:
                 resp.raise_for_status()
-                payload = await resp.json()
+                payload = await read_json(resp)
             access_token = parse_token_response(payload)
             self._token = CachedToken(
                 access_token=access_token, obtained_at=datetime.now(timezone.utc)
@@ -684,7 +686,7 @@ class SrfClient:
             url, headers=headers, params=params, timeout=_client_timeout()
         ) as resp:
             status = resp.status
-            body_text = await resp.text()
+            body_text = await read_text(resp)
         parsed = None
         if status == 200:
             try:

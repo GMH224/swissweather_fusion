@@ -48,10 +48,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from .http_limits import read_json
+
 _LOGGER = logging.getLogger(__name__)
 
 API_BASE_URL = "https://my.wetteralarm.ch"
 ALARMS_URL = f"{API_BASE_URL}/v7/alarms/meteo.json"
+WETTERALARM_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 # Bundled index of Swiss towns: [poi_id, lat, lon]. Wetter-Alarm keys its
 # alarms by point-of-interest id, so a location must be resolved to one.
@@ -395,4 +398,13 @@ class WetterAlarmClient:
             ALARMS_URL, timeout=aiohttp.ClientTimeout(total=20)
         ) as response:
             response.raise_for_status()
-            return await response.json(content_type=None)
+            # v0.4.1 (SWF-SEC-003): bounded, with a larger limit than the
+            # other providers. This is the Swiss-wide list, and each alarm
+            # carries the ids of every location it covers (6,261 in the
+            # bundled index), so a country-wide storm day could produce a
+            # few MB. Losing warnings on exactly that day would be the
+            # worst possible false refusal; 32 MB still caps the parse at
+            # a small fraction of what an unbounded read allowed.
+            return await read_json(
+                response, content_type=None, limit=WETTERALARM_MAX_RESPONSE_BYTES
+            )

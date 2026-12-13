@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import math
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -37,6 +38,7 @@ from ..const import (
     RADAR_ACCUM_MAX_MM,
     RADAR_ACCUM_MIN_MM,
 )
+from .http_limits import read_json
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -458,6 +460,126 @@ def _finite_attr(raw: Any, name: str, *, default: float) -> float:
     return value
 
 
+# v0.4.1 (SWF-SEC-001): wall-clock limit for one isolated parse. The worker
+# also limits its own CPU time (15 s); this catches a process that is
+# blocked rather than busy. A real file reads in well under a second, plus
+# up to about a second of interpreter start on a Raspberry Pi.
+RADAR_WORKER_TIMEOUT_SECONDS = 25
+RADAR_WORKER_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "radar_hdf5_worker.py"
+)
+
+_WORKER_EXIT_MESSAGES = {
+    3: "refused",
+    4: "unreadable",
+    5: "needed more memory than allowed",
+}
+
+
+def _worker_search_path() -> str:
+    """Directories holding h5py and numpy, for the worker's sys.path.
+
+    The worker runs with -I so it ignores PYTHONPATH and user site
+    directories; this hands it exactly the two install locations it needs
+    without importing either package into Home Assistant.
+    """
+    import importlib.util
+
+    entries: list[str] = []
+    for name in ("h5py", "numpy"):
+        spec = importlib.util.find_spec(name)
+        locations = list(spec.submodule_search_locations or []) if spec else []
+        if locations:
+            parent = os.path.dirname(locations[0])
+            if parent not in entries:
+                entries.append(parent)
+    return os.pathsep.join(entries)
+
+
+def _run_radar_worker(data: bytes) -> tuple[dict[str, Any], Any]:
+    """Parse a radar file in a separate, resource-limited process.
+
+    Blocking: call from an executor job. Returns (header, raster), where
+    raster is a float64 numpy array. Every failure of the worker, including
+    a crash, a timeout or a refusal, becomes a ValueError with a short
+    reason, which the coordinator turns into one failed poll.
+    """
+    import json
+    import signal
+    import struct
+    import subprocess
+    import sys
+
+    import numpy as np
+
+    if len(data) > MAX_RADAR_DOWNLOAD_BYTES:
+        raise ValueError("CombiPrecip file is above the download size limit")
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        # One thread is enough to read one raster, and fewer threads keep
+        # the address-space limit meaningful.
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        # No HDF5 filter plugins: only the library's built-in filters.
+        "HDF5_PLUGIN_PRELOAD": "::",
+        "HDF5_USE_FILE_LOCKING": "FALSE",
+    }
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [sys.executable, "-I", RADAR_WORKER_SCRIPT, _worker_search_path()],
+            input=data,
+            capture_output=True,
+            timeout=RADAR_WORKER_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise ValueError(
+            "CombiPrecip file took longer than "
+            f"{RADAR_WORKER_TIMEOUT_SECONDS} s to read; the isolated reader "
+            "was stopped"
+        ) from err
+
+    reason = proc.stderr.decode("utf-8", "replace").strip()[:200]
+    if proc.returncode < 0:
+        signum = -proc.returncode
+        if signum in (signal.SIGKILL, signal.SIGXCPU):
+            # RLIMIT_CPU: the worker's own CPU allowance ran out, which
+            # is how an endless loop inside libhdf5 ends.
+            raise ValueError(
+                "CombiPrecip file kept the isolated reader busy past its "
+                "CPU time limit; it was stopped and Home Assistant was not "
+                "affected"
+            )
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = f"signal {signum}"
+        raise ValueError(
+            f"CombiPrecip file crashed the isolated reader ({name}); "
+            "Home Assistant was not affected"
+        )
+    if proc.returncode != 0:
+        what = _WORKER_EXIT_MESSAGES.get(proc.returncode, f"failed (exit {proc.returncode})")
+        raise ValueError(f"CombiPrecip file {what}: {reason or 'no detail'}")
+
+    out = proc.stdout
+    try:
+        (header_len,) = struct.unpack("<I", out[:4])
+        header = json.loads(out[4:4 + header_len])
+        rows, cols = (int(n) for n in header["shape"])
+    except Exception as err:  # noqa: BLE001
+        raise ValueError("CombiPrecip reader returned a malformed result") from err
+    raw = out[4 + header_len:]
+    if rows < 0 or cols < 0 or len(raw) != rows * cols * 8:
+        raise ValueError("CombiPrecip reader returned a raster of the wrong size")
+    raster = np.frombuffer(raw, dtype="<f8").reshape(rows, cols)
+    return header, raster
+
+
 def extract_values_at_points(
     *, hdf5_path: str, points: list[SamplingPoint], quality: Optional[int] = None
 ) -> list[RadarPixelValue]:
@@ -476,141 +598,176 @@ def extract_values_at_points(
       /dataset1/data1/what      attrs: gain, offset, nodata, undetect
       /what             attrs: date, time (scan validity)
     """
-    import h5py
+    # v0.4.1 (SWF-SEC-001): the file is parsed in an isolated child
+    # process (clients/radar_hdf5_worker.py), never by libhdf5 inside Home
+    # Assistant. What comes back is plain numbers; everything below works
+    # on those exactly as it used to work on the open h5py file.
+    with open(hdf5_path, "rb") as handle:
+        raw_file = handle.read(MAX_RADAR_DOWNLOAD_BYTES + 1)
+    return extract_values_from_bytes(raw_file, points=points, quality=quality)
 
-    with h5py.File(hdf5_path, "r") as f:
-        where = f["where"].attrs
-        dataset = f["dataset1"]["data1"]
-        data = dataset["data"]
-        what = dataset["what"].attrs
-        # v0.3.1 (SWF-ICS-010/021/057/066/071): calibration coefficients
-        # are external data and get the same treatment every other
-        # external number gets. A non-finite gain or offset silently turns
-        # every pixel into NaN, and NaN compares False against both the
-        # nodata and undetect sentinels below, so it would flow straight
-        # through to radar_observations and Model B looking like a
-        # measurement.
-        gain = _finite_attr(what.get("gain", 1.0), "gain", default=1.0)
-        offset = _finite_attr(what.get("offset", 0.0), "offset", default=0.0)
-        nodata = what.get("nodata")
-        undetect = what.get("undetect")
 
-        what_root = f["what"].attrs
-        date_str = what_root.get("date")
-        time_str = what_root.get("time")
-        # v0.3.1 (SWF-ICS-032/065/074), CRITICAL: a missing or malformed
-        # product time REJECTS the file. It used to default to
-        # datetime.now(), which converts "this product's age is unknown"
-        # into "this product was made this instant" — the single most
-        # dangerous direction to be wrong in for a freshness gate.
-        #
-        # Model B's RADAR_FRESHNESS_LIMIT exists to stop stale radar
-        # driving the storm score. A synthesised `now` defeated it
-        # completely and silently: the staler and more broken the
-        # product, the fresher it appeared.
-        #
-        # Raising here rather than returning a sentinel is deliberate.
-        # The caller wraps this whole parse in try/except -> UpdateFailed,
-        # so a bad product becomes one failed poll and the previous good
-        # reading stands. Fail closed, retry in five minutes.
-        if not date_str or not time_str:
-            raise ValueError(
-                "CombiPrecip product has no /what date+time; refusing to "
-                "assign it a synthetic timestamp"
-            )
-        date_str = date_str.decode() if isinstance(date_str, bytes) else date_str
-        time_str = time_str.decode() if isinstance(time_str, bytes) else time_str
-        try:
-            valid_at = datetime.strptime(
-                str(date_str) + str(time_str), "%Y%m%d%H%M%S"
-            ).replace(tzinfo=timezone.utc)
-        except ValueError as err:
-            raise ValueError(
-                f"CombiPrecip product time is unparseable "
-                f"({date_str!r}{time_str!r})"
-            ) from err
+def extract_values_from_bytes(
+    data: bytes, *, points: list[SamplingPoint], quality: Optional[int] = None
+) -> list[RadarPixelValue]:
+    """Read a CombiPrecip file through the isolated worker, then sample it."""
+    header, raster = _run_radar_worker(data)
+    return _extract_from_parts(header, raster, points=points, quality=quality)
 
-        # v0.3.1 (SWF-ICS-033/060/073): the declared grid and the actual
-        # array must agree before any coordinate arithmetic runs.
-        # _pixel_indices derives row/col from /where's xsize and ysize; if
-        # the file's metadata disagrees with the dataset it ships, the
-        # index is computed against one grid and read from another.
-        #
-        # This already failed closed — IndexError propagates to the
-        # coordinator's try/except and becomes a failed poll — so the
-        # change here is the ERROR, not the outcome. "Radar grid metadata
-        # disagrees with the data array" is diagnosable from a log line;
-        # a bare IndexError from inside h5py is not.
-        shape = getattr(data, "shape", None)
-        if shape is not None and len(shape) == 2:
-            declared = (where.get("ysize"), where.get("xsize"))
-            if all(d is not None for d in declared):
-                if (int(declared[0]), int(declared[1])) != tuple(shape):
-                    raise ValueError(
-                        f"CombiPrecip grid metadata {declared} disagrees with "
-                        f"the data array shape {tuple(shape)}"
-                    )
-        elif shape is not None:
-            raise ValueError(
-                f"CombiPrecip data is not a 2-D raster (shape {tuple(shape)})"
-            )
 
-        results: list[RadarPixelValue] = []
-        for point in points:
-            row, col, _, _ = _pixel_indices(
-                where_attrs=where, easting=point.easting, northing=point.northing
-            )
-            if row is None or col is None:
-                # v0.1.24 (P1-18): genuinely outside the radar grid.
-                # Reported with the same shape already used for the
-                # file's own missing-data sentinel, so no downstream
-                # consumer needs a new code path.
-                results.append(
-                    RadarPixelValue(
-                        label=point.label,
-                        precip_accum_mm_1h=None,
-                        valid_at=valid_at,
-                        quality=quality,
-                    )
+def _sentinel(raw: Any) -> Optional[float]:
+    """nodata/undetect as a float, or None when absent or not a number.
+
+    The worker passes non-finite numbers as text so its JSON stays strict;
+    float() restores them. A NaN sentinel matches nothing, as before.
+    """
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_from_parts(
+    header: dict[str, Any],
+    raster: Any,
+    *,
+    points: list[SamplingPoint],
+    quality: Optional[int],
+) -> list[RadarPixelValue]:
+    """The sampling logic, unchanged since v0.3.1, on worker output."""
+    where = header.get("where") or {}
+    data = raster
+    what = header.get("data_what") or {}
+    # v0.3.1 (SWF-ICS-010/021/057/066/071): calibration coefficients
+    # are external data and get the same treatment every other
+    # external number gets. A non-finite gain or offset silently turns
+    # every pixel into NaN, and NaN compares False against both the
+    # nodata and undetect sentinels below, so it would flow straight
+    # through to radar_observations and Model B looking like a
+    # measurement.
+    gain = _finite_attr(what.get("gain", 1.0), "gain", default=1.0)
+    offset = _finite_attr(what.get("offset", 0.0), "offset", default=0.0)
+    nodata = _sentinel(what.get("nodata"))
+    undetect = _sentinel(what.get("undetect"))
+
+    what_root = header.get("root_what") or {}
+    date_str = what_root.get("date")
+    time_str = what_root.get("time")
+    # v0.3.1 (SWF-ICS-032/065/074), CRITICAL: a missing or malformed
+    # product time REJECTS the file. It used to default to
+    # datetime.now(), which converts "this product's age is unknown"
+    # into "this product was made this instant" — the single most
+    # dangerous direction to be wrong in for a freshness gate.
+    #
+    # Model B's RADAR_FRESHNESS_LIMIT exists to stop stale radar
+    # driving the storm score. A synthesised `now` defeated it
+    # completely and silently: the staler and more broken the
+    # product, the fresher it appeared.
+    #
+    # Raising here rather than returning a sentinel is deliberate.
+    # The caller wraps this whole parse in try/except -> UpdateFailed,
+    # so a bad product becomes one failed poll and the previous good
+    # reading stands. Fail closed, retry in five minutes.
+    if not date_str or not time_str:
+        raise ValueError(
+            "CombiPrecip product has no /what date+time; refusing to "
+            "assign it a synthetic timestamp"
+        )
+    date_str = date_str.decode() if isinstance(date_str, bytes) else date_str
+    time_str = time_str.decode() if isinstance(time_str, bytes) else time_str
+    try:
+        valid_at = datetime.strptime(
+            str(date_str) + str(time_str), "%Y%m%d%H%M%S"
+        ).replace(tzinfo=timezone.utc)
+    except ValueError as err:
+        raise ValueError(
+            f"CombiPrecip product time is unparseable "
+            f"({date_str!r}{time_str!r})"
+        ) from err
+
+    # v0.3.1 (SWF-ICS-033/060/073): the declared grid and the actual
+    # array must agree before any coordinate arithmetic runs.
+    # _pixel_indices derives row/col from /where's xsize and ysize; if
+    # the file's metadata disagrees with the dataset it ships, the
+    # index is computed against one grid and read from another.
+    #
+    # This already failed closed — IndexError propagates to the
+    # coordinator's try/except and becomes a failed poll — so the
+    # change here is the ERROR, not the outcome. "Radar grid metadata
+    # disagrees with the data array" is diagnosable from a log line;
+    # a bare IndexError from inside h5py is not.
+    shape = getattr(data, "shape", None)
+    if shape is not None and len(shape) == 2:
+        declared = (where.get("ysize"), where.get("xsize"))
+        if all(d is not None for d in declared):
+            if (int(declared[0]), int(declared[1])) != tuple(shape):
+                raise ValueError(
+                    f"CombiPrecip grid metadata {declared} disagrees with "
+                    f"the data array shape {tuple(shape)}"
                 )
-                continue
-            raw_value = data[row, col]
+    elif shape is not None:
+        raise ValueError(
+            f"CombiPrecip data is not a 2-D raster (shape {tuple(shape)})"
+        )
 
-            if nodata is not None and raw_value == nodata:
-                results.append(
-                    RadarPixelValue(label=point.label, precip_accum_mm_1h=None, valid_at=valid_at, quality=quality)
-                )
-                continue
-            if undetect is not None and raw_value == undetect:
-                results.append(
-                    RadarPixelValue(label=point.label, precip_accum_mm_1h=0.0, valid_at=valid_at, quality=quality)
-                )
-                continue
-
-            value = float(raw_value) * gain + offset
-            # v0.3.1: the decoded result is bounded too, not just its
-            # inputs. Finite inputs can still produce a physically absurd
-            # accumulation, and `provider_validation` — which guards every
-            # FORECAST value — was never wired to the radar path.
-            # Out-of-range reads as "no data", the representation every
-            # downstream consumer already handles.
-            if not math.isfinite(value) or not (
-                RADAR_ACCUM_MIN_MM <= value <= RADAR_ACCUM_MAX_MM
-            ):
-                _LOGGER.warning(
-                    "CombiPrecip pixel %s decoded to an implausible "
-                    "accumulation (%r mm); treating as no-data",
-                    point.label, value,
-                )
-                results.append(
-                    RadarPixelValue(label=point.label, precip_accum_mm_1h=None,
-                                    valid_at=valid_at, quality=quality)
-                )
-                continue
+    results: list[RadarPixelValue] = []
+    for point in points:
+        row, col, _, _ = _pixel_indices(
+            where_attrs=where, easting=point.easting, northing=point.northing
+        )
+        if row is None or col is None:
+            # v0.1.24 (P1-18): genuinely outside the radar grid.
+            # Reported with the same shape already used for the
+            # file's own missing-data sentinel, so no downstream
+            # consumer needs a new code path.
             results.append(
-                RadarPixelValue(label=point.label, precip_accum_mm_1h=value, valid_at=valid_at, quality=quality)
+                RadarPixelValue(
+                    label=point.label,
+                    precip_accum_mm_1h=None,
+                    valid_at=valid_at,
+                    quality=quality,
+                )
             )
-        return results
+            continue
+        raw_value = data[row, col]
+
+        if nodata is not None and raw_value == nodata:
+            results.append(
+                RadarPixelValue(label=point.label, precip_accum_mm_1h=None, valid_at=valid_at, quality=quality)
+            )
+            continue
+        if undetect is not None and raw_value == undetect:
+            results.append(
+                RadarPixelValue(label=point.label, precip_accum_mm_1h=0.0, valid_at=valid_at, quality=quality)
+            )
+            continue
+
+        value = float(raw_value) * gain + offset
+        # v0.3.1: the decoded result is bounded too, not just its
+        # inputs. Finite inputs can still produce a physically absurd
+        # accumulation, and `provider_validation` — which guards every
+        # FORECAST value — was never wired to the radar path.
+        # Out-of-range reads as "no data", the representation every
+        # downstream consumer already handles.
+        if not math.isfinite(value) or not (
+            RADAR_ACCUM_MIN_MM <= value <= RADAR_ACCUM_MAX_MM
+        ):
+            _LOGGER.warning(
+                "CombiPrecip pixel %s decoded to an implausible "
+                "accumulation (%r mm); treating as no-data",
+                point.label, value,
+            )
+            results.append(
+                RadarPixelValue(label=point.label, precip_accum_mm_1h=None,
+                                valid_at=valid_at, quality=quality)
+            )
+            continue
+        results.append(
+            RadarPixelValue(label=point.label, precip_accum_mm_1h=value, valid_at=valid_at, quality=quality)
+        )
+    return results
 
 
 class CombiPrecipClient:
@@ -623,9 +780,9 @@ class CombiPrecipClient:
     event loop. h5py itself has no async support at all regardless, so
     the fix is a clean split: `async_fetch_latest_bytes` does only the
     async STAC query + HTTP download (both genuinely non-blocking via
-    aiohttp) and returns raw bytes; `write_temp_and_extract` does
-    everything blocking (temp dir, file write, h5py parse, cleanup) as a
-    single plain synchronous method, meant to be called via
+    aiohttp) and returns raw bytes; `extract_from_bytes` does
+    everything blocking (since v0.4.1: running the isolated reader
+    process) as a single plain synchronous method, meant to be called via
     `hass.async_add_executor_job()` by the coordinator — the same pattern
     every other blocking operation in this project already uses.
     """
@@ -652,7 +809,7 @@ class CombiPrecipClient:
 
     async def async_fetch_latest_bytes(self) -> bytes:  # noqa: D401
         """Async-only: STAC query + HTTP download. No file I/O here at
-        all — that's handled separately by write_temp_and_extract, which
+        all — that's handled separately by extract_from_bytes, which
         must be called via an executor job, not awaited directly.
         """
         import aiohttp
@@ -683,7 +840,7 @@ class CombiPrecipClient:
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     resp.raise_for_status()
-                    payload = await resp.json()
+                    payload = await read_json(resp)
             except Exception as err:  # noqa: BLE001 - try the next day
                 errors.append(f"{day}: {err}")
                 continue
@@ -700,7 +857,7 @@ class CombiPrecipClient:
             )
         latest = assets[0]
         # v0.1.24 (P1-16): remember the quality code parsed from the
-        # selected filename so write_temp_and_extract can stamp it onto
+        # selected filename so extract_from_bytes can stamp it onto
         # every pixel it produces. Instance state rather than a return
         # value because the async fetch and the blocking parse are
         # deliberately split across an executor-job boundary.
@@ -712,10 +869,22 @@ class CombiPrecipClient:
         # catalogue that has been made to point somewhere else.
         _assert_trusted_asset_origin(latest.href)
 
+        # v0.4.1 (SWF-SEC-004): no redirects. The allowlist above checks
+        # the href, but aiohttp follows redirects by default, so a redirect
+        # from the trusted host would have fetched the file from anywhere
+        # without that check. MeteoSwiss serves the files directly; any
+        # answer other than 200 is a failed poll.
         async with self._session.get(
-            latest.href, timeout=aiohttp.ClientTimeout(total=60)
+            latest.href,
+            timeout=aiohttp.ClientTimeout(total=60),
+            allow_redirects=False,
         ) as resp:
             resp.raise_for_status()
+            if resp.status != 200:
+                raise ValueError(
+                    f"CombiPrecip asset answered HTTP {resp.status} instead of "
+                    "the file; redirects are not followed"
+                )
             # v0.3.1 (SWF-ICS-008/026/070): bounded read. `resp.read()`
             # allocates whatever arrives — and this is the one client
             # downloading a binary file, so a truncated, mis-served or
@@ -749,21 +918,16 @@ class CombiPrecipClient:
                 chunks.append(chunk)
             return b"".join(chunks)
 
-    def write_temp_and_extract(self, data: bytes) -> list[RadarPixelValue]:
-        """Synchronous — must only ever be called via
-        hass.async_add_executor_job(), never awaited/called directly from
-        async code. Handles the entire blocking sequence (temp directory,
-        file write, h5py parse, cleanup) in one place.
-        """
-        import os
-        import tempfile
+    def extract_from_bytes(self, data: bytes) -> list[RadarPixelValue]:
+        """Synchronous — call via hass.async_add_executor_job() only.
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            local_path = os.path.join(tmp_dir, "combiprecip_latest.h5")
-            with open(local_path, "wb") as f:
-                f.write(data)
-            return extract_values_at_points(
-                hdf5_path=local_path,
-                points=self._points,
-                quality=self._last_asset_quality,
-            )
+        v0.4.1 (SWF-SEC-001): hands the downloaded bytes to the isolated
+        reader process. Up to v0.4.0 this wrote a temporary file and
+        opened it with h5py inside Home Assistant; a corrupt file could
+        then crash or freeze the whole process (see radar_hdf5_worker.py).
+        The bytes now go to the worker over a pipe, so no temporary file
+        is needed either.
+        """
+        return extract_values_from_bytes(
+            data, points=self._points, quality=self._last_asset_quality
+        )

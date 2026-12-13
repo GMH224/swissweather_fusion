@@ -32,6 +32,7 @@ from ..const import (
     METEOBLUE_WINTER_HOURS_LOCAL,
 )
 from ..fingerprint import fingerprint_points
+from .http_limits import read_json
 
 BASE_URL = "https://my.meteoblue.com/packages/basic-1h_basic-day"
 
@@ -372,5 +373,5 @@ class MeteoblueClient:
             url, timeout=aiohttp.ClientTimeout(total=30)
         ) as resp:
             resp.raise_for_status()
-            payload = await resp.json()
+            payload = await read_json(resp)
         return parse_forecast_response(payload)

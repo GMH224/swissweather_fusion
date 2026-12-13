@@ -25,7 +25,11 @@ import math
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import json as _json_mod
+
 import pytest
+
+from tests.http_fakes import FakeHTTPResponse
 
 from swissweather_fusion import coordinator as coord
 from swissweather_fusion import forecast_parameters as fp
@@ -142,26 +146,16 @@ def test_the_run_fingerprint_matches_the_v0_3_2_algorithm():
     assert open_meteo.parse_forecast_response(_payload(True)).run_fingerprint == expected
 
 
-class _FakeResponse:
+class _FakeResponse(FakeHTTPResponse):
+    """v0.4.1: body-based (see tests/http_fakes.py). A non-JSON 400 body
+    is served as text/html, as a real server would."""
+
     def __init__(self, status, body, body_is_json=True):
-        self.status = status
-        self._body = body
-        self._json = body_is_json
-
-    async def json(self):
-        if not self._json:
-            raise ValueError("not JSON")
-        return self._body
-
-    def raise_for_status(self):
-        if self.status >= 400:
-            raise RuntimeError(f"HTTP {self.status}")
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
+        super().__init__(
+            status=status,
+            body=_json_mod.dumps(body) if body_is_json else body,
+            content_type="application/json" if body_is_json else "text/html",
+        )
 
 
 class _FakeSession:
