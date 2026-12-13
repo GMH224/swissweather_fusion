@@ -13,7 +13,7 @@ weather (temperature/rain arriving together with a pressure signature),
 using MeteoSwiss's CombiPrecip radar feed and an optional independent
 check from Meteonomiqs.
 
-**Status: v0.4.0 — learning tuned on your own data: a 3-day learning memory for every source, no season restarts, and a short-range correction from your station's latest error (1–6 hours ahead); dew point consistent with temperature and humidity; gusts fused by median. v0.3.6 — database performance: the timeouts that made the weather entity "unavailable" on large databases are fixed; forecasts and learning are unchanged. v0.3.5 — the reference station now also publishes every 10-minute record of the last 6 hours (`recent_values`). v0.3.4 — for downstream consumers: cloud cover by layer (low / mid / high), corrected SRF irradiance timing, and live measurements from the nearest MeteoSwiss station; on top of v0.3.3 solar radiation and the v0.3.x measurement release.** 1010 tests, package pyflakes clean.
+**Status: v0.4.1 — security hardening after a fuzz review of every external input: the radar file is read in an isolated process (a corrupt file can no longer crash or freeze Home Assistant), API keys no longer appear in error sensors, and every provider response has a size limit; forecasts and learning are unchanged. v0.4.0 — learning tuned on your own data: a 3-day learning memory for every source, no season restarts, and a short-range correction from your station's latest error (1–6 hours ahead); dew point consistent with temperature and humidity; gusts fused by median. v0.3.6 — database performance: the timeouts that made the weather entity "unavailable" on large databases are fixed; forecasts and learning are unchanged. v0.3.5 — the reference station now also publishes every 10-minute record of the last 6 hours (`recent_values`). v0.3.4 — for downstream consumers: cloud cover by layer (low / mid / high), corrected SRF irradiance timing, and live measurements from the nearest MeteoSwiss station; on top of v0.3.3 solar radiation and the v0.3.x measurement release.** 1065 tests, package pyflakes clean.
 
 > **If you have ever seen "Config flow could not be loaded: 500 Internal
 > Server Error"** when opening setup, reconfigure or Configure — that was
@@ -56,6 +56,35 @@ v0.3.0's own account is in
 Continued real-world testing remains the priority. This is a
 carefully-reviewed codebase, not a battle-tested one.
 
+> **Upgrading to v0.4.1?** A security release. No learning reset, no
+> configuration change, and forecasts, learning and every entity are
+> unchanged. Home Assistant installs h5py 3.16 (or newer) on the first
+> start after the update; that needs an internet connection once.
+>
+> What changes:
+>
+> - **Radar files are read in a separate process** with time and memory
+>   limits. A corrupt or malicious CombiPrecip file used to be able to
+>   crash Home Assistant, keep a CPU core at 100 % until restart, or use
+>   gigabytes of memory; now it costs one failed radar poll (retried after
+>   5 minutes) and an entry in "combiprecip: last data error". Files that
+>   point to other files on the host are refused. Each radar poll now
+>   starts a short-lived Python process (about half a second of CPU on a
+>   Raspberry Pi, every 5 minutes).
+> - **API keys and your coordinates are removed** from the "last auth
+>   error" and "last data error" sensors and from the error messages Home
+>   Assistant logs. Before v0.4.1 a meteoblue or Open-Meteo (commercial)
+>   error could write the full request URL, including `apikey=...`, into
+>   the sensor state and the recorder history. **If you use a meteoblue
+>   or commercial Open-Meteo key, check the history of those sensors; if
+>   `apikey=` appears, rotate the key with the provider.**
+> - **Every provider response is limited to 8 MB** (real responses are
+>   tens to a few hundred kB; the Swiss-wide Wetter-Alarm list gets 32 MB).
+>   The radar download no longer follows redirects.
+>
+> Details in
+> [swissweather_fusion_v0.4.1_release_audit.md](swissweather_fusion_v0.4.1_release_audit.md).
+>
 > **Upgrading to v0.4.0?** Requires Home Assistant 2026.10 or later. No
 > learning reset and no configuration change: the learned corrections
 > carry over (their season label becomes "ALL").
@@ -469,6 +498,10 @@ in their attributes.
   documented ODIM_H5 standard, not a downloaded real file (no network
   access to data.geo.admin.ch in the environment that built this) — worth
   verifying against a real file early.
+- Since v0.4.1 the radar file is read in a separate, resource-limited
+  process (`clients/radar_hdf5_worker.py`), because libhdf5 can crash or
+  hang on a corrupt file. That process runs as the Home Assistant user;
+  see the v0.4.1 release audit, §7, for what it does and does not contain.
 - Model B's v0 rule is a hand-crafted heuristic, not a trained model — see
   DEVELOPER.md for the upgrade path once a storm season of data exists.
 
