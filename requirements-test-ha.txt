@@ -1,0 +1,7 @@
+# For tests_ha/, on top of homeassistant==2026.12.3 (Python 3.14.2+).
+pytest
+pytest-asyncio
+h5py>=3.16.0
+pyproj>=3.6.0
+numpy
+home-assistant-frontend==20261125.7

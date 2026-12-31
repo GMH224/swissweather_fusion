@@ -2200,6 +2200,25 @@ horizons the series is three-hourly. Below 75% coverage no total is
 published. `None` is honest; tripling the sum on an assumption about
 whether a three-hourly value is a rate or an accumulation would not be.
 
+## v0.4.2 — announced alarms, and tests inside a real Home Assistant
+
+`WETTERALARM_LOOKAHEAD` was 6 hours, reasoned from summer thunderstorm
+advisories. Winter alarms are announced a day or more ahead, so the sensor hid
+them. The publisher decides when an alarm is worth announcing; the integration
+shows all of them. The sensor STATE keeps meaning "in force now".
+
+Two test suites, both on Python 3.14:
+
+    pip install homeassistant==2026.12.3 -r requirements-test.txt -r requirements-test-ha.txt
+    export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1   # some plugins import httpx before HA does
+    python -m pytest tests
+    python -m pytest -p pytest_asyncio.plugin tests_ha
+
+Run them separately: `tests/` replaces Home Assistant with small stand-ins,
+`tests_ha/` needs the real one. Reloads now go through Home Assistant's own
+helpers; do not add an update listener again (it would reload twice).
+Details: `swissweather_fusion_v0.4.2_release_audit.md`.
+
 ## v0.4.0 — learning tuned on the installation's own data
 
 The backtest (SWF-ICS-WX-INFO-003) proposed C1–C8 from 14 months of
@@ -2641,10 +2660,8 @@ to end. It does now.
   `models/model_a.py` but still not wired into the live blend — it needs
   each source's own grid elevation (`HSURF` for CH1/CH2/D2, `height` for
   meteoblue) threaded through from the forecast responses.
-- **CombiPrecip's HDF5 internal layout is unverified** against a real
-  downloaded file. The filename/product contract is now grounded in
-  MeteoSwiss's published documentation; the in-file group structure is
-  not.
+- **CombiPrecip's HDF5 internal layout**: confirmed since (v0.4.2 note). Live
+  installations decode real files, and the recorded layout is a test case.
 - **Cross-source pressure semantics (IND-12).** Open-Meteo requests
   `pressure_msl` and meteoblue maps `sealevelpressure`, both explicitly
   MSL. Whether SRF's `PRESSURE_HPA` is MSL or station-level is

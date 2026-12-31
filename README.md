@@ -13,7 +13,7 @@ weather (temperature/rain arriving together with a pressure signature),
 using MeteoSwiss's CombiPrecip radar feed and an optional independent
 check from Meteonomiqs.
 
-**Status: v0.4.1 — security hardening after a fuzz review of every external input: the radar file is read in an isolated process (a corrupt file can no longer crash or freeze Home Assistant), API keys no longer appear in error sensors, and every provider response has a size limit; forecasts and learning are unchanged. v0.4.0 — learning tuned on your own data: a 3-day learning memory for every source, no season restarts, and a short-range correction from your station's latest error (1–6 hours ahead); dew point consistent with temperature and humidity; gusts fused by median. v0.3.6 — database performance: the timeouts that made the weather entity "unavailable" on large databases are fixed; forecasts and learning are unchanged. v0.3.5 — the reference station now also publishes every 10-minute record of the last 6 hours (`recent_values`). v0.3.4 — for downstream consumers: cloud cover by layer (low / mid / high), corrected SRF irradiance timing, and live measurements from the nearest MeteoSwiss station; on top of v0.3.3 solar radiation and the v0.3.x measurement release.** 1065 tests, package pyflakes clean.
+**Status: v0.4.2 — announced weather alarms are shown however far ahead they start (previously only within 6 hours); requires Home Assistant 2026.12.3; tested inside a real Home Assistant. v0.4.1 — security hardening after a fuzz review of every external input: the radar file is read in an isolated process (a corrupt file can no longer crash or freeze Home Assistant), API keys no longer appear in error sensors, and every provider response has a size limit; forecasts and learning are unchanged. v0.4.0 — learning tuned on your own data: a 3-day learning memory for every source, no season restarts, and a short-range correction from your station's latest error (1–6 hours ahead); dew point consistent with temperature and humidity; gusts fused by median. v0.3.6 — database performance: the timeouts that made the weather entity "unavailable" on large databases are fixed; forecasts and learning are unchanged. v0.3.5 — the reference station now also publishes every 10-minute record of the last 6 hours (`recent_values`). v0.3.4 — for downstream consumers: cloud cover by layer (low / mid / high), corrected SRF irradiance timing, and live measurements from the nearest MeteoSwiss station; on top of v0.3.3 solar radiation and the v0.3.x measurement release.** 1123 tests, package pyflakes clean.
 
 > **If you have ever seen "Config flow could not be loaded: 500 Internal
 > Server Error"** when opening setup, reconfigure or Configure — that was
@@ -56,6 +56,24 @@ v0.3.0's own account is in
 Continued real-world testing remains the priority. This is a
 carefully-reviewed codebase, not a battle-tested one.
 
+> **Upgrading to v0.4.2?** Requires Home Assistant **2026.12.3** or later.
+> No learning reset, no configuration change.
+>
+> - **Announced alarms are visible at once.** "Official weather warning" now
+>   shows every announced alarm for your location as `next_warning_*`, plus
+>   the full list in `upcoming_warnings`. Until v0.4.1 an alarm appeared only
+>   6 hours before its start. The sensor's state still changes only when the
+>   alarm starts, so automations do not fire early.
+> - Changing the location or the SRF key reloads the integration once
+>   instead of twice.
+> - On a new installation, the storage period entered during setup is now
+>   used (it was replaced by the default of 90 days).
+> - The diagnostics show which HDF5 library reads the radar files
+>   (`radar_reader`); an old one is reported in the log.
+>
+> Details in
+> [swissweather_fusion_v0.4.2_release_audit.md](swissweather_fusion_v0.4.2_release_audit.md).
+>
 > **Upgrading to v0.4.1?** A security release. No learning reset, no
 > configuration change, and forecasts, learning and every entity are
 > unchanged. Home Assistant installs h5py 3.16 (or newer) on the first
@@ -259,6 +277,7 @@ forecasts (a technique called Model Output Statistics).
 
 ## Requirements
 
+- Home Assistant 2026.12.3 or later.
 - A Home Assistant instance with local temperature, humidity, and pressure
   sensors already set up (rain/wind support is planned for later).
 - Four free API credentials (no cost for the tiers this integration uses):
@@ -494,10 +513,6 @@ in their attributes.
   step (comparing past forecasts against real station readings and
   updating the learned correction) now runs every 20 minutes; this sensor
   reports its last real run.
-- The CombiPrecip radar client's HDF5 parsing is built against the
-  documented ODIM_H5 standard, not a downloaded real file (no network
-  access to data.geo.admin.ch in the environment that built this) — worth
-  verifying against a real file early.
 - Since v0.4.1 the radar file is read in a separate, resource-limited
   process (`clients/radar_hdf5_worker.py`), because libhdf5 can crash or
   hang on a corrupt file. That process runs as the Home Assistant user;
