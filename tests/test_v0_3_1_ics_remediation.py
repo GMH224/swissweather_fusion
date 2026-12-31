@@ -18,7 +18,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 import pytest
-import voluptuous as vol
+import probatio as vol
 
 from swissweather_fusion import config_flow, provider_validation
 from swissweather_fusion import coordinator as coord
@@ -524,8 +524,6 @@ def test_every_config_flow_schema_can_be_rendered_by_home_assistant():
     This test renders every schema the way HA does. It is the reason the
     validator is now a `vol.Coerce` subclass rather than a function.
     """
-    import voluptuous_serialize
-
     # Every named validator in the module, found by inspection rather
     # than listed — a new validator added later is covered automatically,
     # which is the whole point. Listing them by hand is how the last one
@@ -539,7 +537,7 @@ def test_every_config_flow_schema_can_be_rendered_by_home_assistant():
     assert len(validators) >= 5, "validator discovery found suspiciously few"
     for name, validator in validators.items():
         try:
-            voluptuous_serialize.convert(
+            vol.to_field_list(
                 vol.Schema({vol.Optional("field"): validator})
             )
         except Exception as err:  # noqa: BLE001
@@ -564,7 +562,7 @@ def test_every_config_flow_schema_can_be_rendered_by_home_assistant():
     }
     for label, schema in schemas.items():
         try:
-            voluptuous_serialize.convert(schema)
+            vol.to_field_list(schema)
         except Exception as err:  # noqa: BLE001
             pytest.fail(
                 f"{label} cannot be rendered by Home Assistant — the form "

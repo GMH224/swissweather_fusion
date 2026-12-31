@@ -27,6 +27,7 @@ from ..const import (
     OPEN_METEO_METADATA_URL_TEMPLATE,
 )
 from ..fingerprint import compute_content_fingerprint
+from ..provider_validation import valid_elevation_m
 
 import logging
 
@@ -402,7 +403,7 @@ def parse_forecast_response(payload: dict[str, Any]) -> ParsedForecast:
     hourly = payload.get("hourly", {})
     times = hourly.get("time", [])
     issued_at = datetime.now(timezone.utc)
-    grid_elevation_m = payload.get("elevation")
+    grid_elevation_m = valid_elevation_m(payload.get("elevation"))
     run_fingerprint = _compute_run_fingerprint(hourly)
 
     points: list[ForecastPoint] = []
@@ -441,9 +442,9 @@ def parse_forecast_response(payload: dict[str, Any]) -> ParsedForecast:
 
 def parse_elevation_response(payload: dict[str, Any]) -> Optional[float]:
     elevations = payload.get("elevation")
-    if not elevations:
+    if not isinstance(elevations, (list, tuple)) or not elevations:
         return None
-    return float(elevations[0])
+    return valid_elevation_m(elevations[0])
 
 
 def extract_error_reason(payload: dict[str, Any]) -> Optional[str]:

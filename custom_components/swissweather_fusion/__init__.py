@@ -36,6 +36,7 @@ from .const import (
     DOMAIN,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.loader import async_get_integration
 
 from .coordinator import (
     StormEventReconciliationCoordinator,
@@ -53,6 +54,7 @@ from .coordinator import (
     StationCoordinator,
 )
 from .diagnostics_recorder import DiagnosticsRecorder
+from .provider_validation import valid_elevation_m
 from .storage.db import SCHEMA_VERSION, SwissWeatherDB
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,33 +68,19 @@ PLATFORMS = [
 ]
 
 
-def _integration_version(hass: HomeAssistant) -> str:
-    """The version Home Assistant itself has already loaded for us.
+async def _integration_version(hass: HomeAssistant) -> str:
+    """The version Home Assistant has loaded, for the start-up log line.
 
-    **v0.1.26 fix.** v0.1.25 read manifest.json with a plain open() from
-    async_setup_entry, which is a blocking file read on the event loop —
-    Home Assistant detects and warns about exactly this:
-
-        Detected blocking call to open with args
-        ('/config/custom_components/swissweather_fusion/manifest.json',)
-        inside the event loop
-
-    Embarrassing in a diagnostic helper whose entire purpose is to make
-    problems easier to see. It is also unnecessary work: Home Assistant
-    parses every custom integration's manifest during startup and keeps
-    it in the loader's integration cache, so the value is already in
-    memory. `hass.data["integrations"]` is not a public API, hence the
-    defensive access and the fallback — but reading a cached value costs
-    nothing and touches no disk.
+    v0.4.2 (SWF-042-005): through the loader's public API. It returns the
+    manifest Home Assistant already parsed, so there is no file access on
+    the event loop (the v0.1.25 defect) and no reliance on the private
+    `hass.data["integrations"]` structure (v0.1.26 to v0.4.1).
     """
     try:
-        integration = hass.data.get("integrations", {}).get(DOMAIN)
-        version = getattr(integration, "version", None)
-        if version is not None:
-            return str(version)
-    except Exception:  # noqa: BLE001 - diagnostics must never break setup
-        pass
-    return "unknown"
+        integration = await async_get_integration(hass, DOMAIN)
+        return str(integration.version or "unknown")
+    except Exception:  # noqa: BLE001 - a log line must never break setup
+        return "unknown"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -110,7 +98,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # credentials back in v0.1.2.
     options_first = entry.options or {}
     override = options_first.get(CONF_ELEVATION_OVERRIDE, data.get(CONF_ELEVATION_OVERRIDE))
-    elevation_effective = override if override is not None else data.get("elevation_looked_up")
+    stored_elevation = (
+        override if override is not None else data.get("elevation_looked_up")
+    )
+    # v0.4.2 (SWF-042-002): checked again on every load, because an entry
+    # saved by an older version may hold a value the lookup should never
+    # have accepted. None means "unknown", which skips the correction.
+    elevation_effective = valid_elevation_m(stored_elevation)
+    if stored_elevation is not None and elevation_effective is None:
+        _LOGGER.warning(
+            "The stored elevation is not usable; temperatures are not "
+            "corrected for elevation until it is set again under Reconfigure"
+        )
 
     # v0.1.25: log the loaded version at INFO on every setup.
     #
@@ -122,7 +121,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # actually land" is answerable in one line.
     _LOGGER.info(
         "SwissWeather Fusion %s starting up (database schema v%s)",
-        _integration_version(hass),
+        await _integration_version(hass),
         SCHEMA_VERSION,
     )
 
@@ -560,18 +559,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
 
-    # v0.1.2 fix: nothing reloaded the integration when options changed —
-    # station sensor edits or credential updates via Configure would sit
-    # in entry.options unused until a manual restart. This is the
-    # standard HA pattern: any options-flow save triggers a full reload,
-    # so changes actually take effect.
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-
+    # v0.4.2 (SWF-042-005): no update listener here any more. Saving options
+    # reloads through OptionsFlowWithReload; reauth and reconfigure reload
+    # through async_update_reload_and_abort (see config_flow.py).
     return True
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 def _all_coordinators(runtime: dict) -> list:

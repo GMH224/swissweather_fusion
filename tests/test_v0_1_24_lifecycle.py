@@ -9,7 +9,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-import voluptuous as vol
+import probatio as vol  # v0.4.2: Home Assistant's successor to voluptuous
 
 from swissweather_fusion import config_flow as cf
 from swissweather_fusion import redaction
@@ -160,29 +160,21 @@ def test_reauth_confirm_clears_stale_srf_credential_from_options():
     """
     recorded = {}
 
-    class FakeEntries:
-        def async_get_entry(self, entry_id):
-            return SimpleNamespace(
-                entry_id="e1",
-                data={CONF_SRF_CONSUMER_KEY: "old"},
-                options={
-                    CONF_SRF_CONSUMER_KEY: "stale-from-options",
-                    "purge_days": 90,
-                },
-            )
-
-        def async_update_entry(self, entry, **kwargs):
-            recorded.update(kwargs)
-
-        async def async_reload(self, entry_id):
-            return None
-
+    # v0.4.2: the flow now uses Home Assistant's own helpers for this. The
+    # same step runs against the real core in tests_ha/.
     flow = object.__new__(cf.SwissWeatherFusionConfigFlow)
     flow._data = {}
-    flow.hass = SimpleNamespace(config_entries=FakeEntries())
-    flow.context = {"entry_id": "e1"}
-    flow.async_abort = lambda reason: {"type": "abort", "reason": reason}
-    flow.async_show_form = lambda **kw: {"type": "form"}
+    flow._get_reauth_entry = lambda: SimpleNamespace(
+        entry_id="e1",
+        data={CONF_SRF_CONSUMER_KEY: "old"},
+        options={CONF_SRF_CONSUMER_KEY: "stale-from-options", "purge_days": 90},
+    )
+
+    def _update_reload_and_abort(entry, *, reason, **kwargs):
+        recorded.update(kwargs)
+        return {"type": "abort", "reason": reason}
+
+    flow.async_update_reload_and_abort = _update_reload_and_abort
 
     result = asyncio.run(
         flow.async_step_reauth_confirm(

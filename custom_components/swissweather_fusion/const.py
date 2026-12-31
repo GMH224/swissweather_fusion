@@ -827,12 +827,20 @@ WETTERALARM_POLL_INTERVAL = timedelta(minutes=20)
 WETTERALARM_MAX_POI_DISTANCE_KM = 25.0
 
 
-# v0.2.7 (SWF-027-001): how far ahead a published-but-not-yet-started
-# warning is still surfaced. Wetter-Alarm's own "Gewittergefahr"
-# advisory is explicitly issued "several hours" ahead per their public
-# documentation; 6 hours covers that without showing warnings so far out
-# they are not yet actionable.
-WETTERALARM_LOOKAHEAD = timedelta(hours=6)
+# How far ahead a published-but-not-yet-started warning is surfaced.
+#
+# v0.2.7 (SWF-027-001) set this to 6 hours, reasoning from the summer
+# "Gewittergefahr" advisory, which is issued a few hours ahead.
+#
+# v0.4.2 (SWF-042-001): effectively no limit. On 30 Dec 2026 a winter
+# alarm for the next morning (start 09:00) was on Wetter-Alarm's website
+# while this integration showed nothing at all, because the start was
+# more than 6 hours away. Storm, snow and frost alarms are published a day
+# or more ahead, and that notice is their whole point. The publisher
+# decides when a warning is worth announcing; hiding an announced one is
+# not this integration's call. A year only guards against a nonsense
+# date in the feed.
+WETTERALARM_LOOKAHEAD = timedelta(days=365)
 
 
 # ---------------------------------------------------------------------------

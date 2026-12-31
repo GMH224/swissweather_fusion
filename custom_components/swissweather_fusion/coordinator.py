@@ -1101,7 +1101,36 @@ class CombiPrecipCoordinator(DataUpdateCoordinator):
             distances_km=UPWIND_DISTANCES_KM,
             labels=UPWIND_POINT_LABELS,
         )
+        self._libraries_logged = False
         self.health = SourceHealth()
+
+    @property
+    def reader_libraries(self) -> Optional[dict[str, str]]:
+        """h5py and HDF5 versions the isolated radar reader reported."""
+        return getattr(self._client, "reader_libraries", None)
+
+    def _log_reader_libraries_once(self) -> None:
+        """v0.4.2 (SWF-042-004): say once which HDF5 library reads radar.
+
+        HDF5 1.14.6 and older have published memory-safety defects for
+        malformed files. h5py from PyPI brings HDF5 2.0, but another
+        build may be linked against a system library, and nothing else
+        would show it. The reader is isolated either way, so this informs;
+        it does not disable radar.
+        """
+        libraries = self.reader_libraries
+        if self._libraries_logged or not libraries:
+            return
+        self._libraries_logged = True
+        major = libraries["hdf5"].split(".", 1)[0]
+        log = _LOGGER.warning if major in ("0", "1") else _LOGGER.info
+        log(
+            "Radar files are read with h5py %s and HDF5 %s%s",
+            libraries["h5py"], libraries["hdf5"],
+            " (HDF5 before 2.0 has known defects with malformed files; "
+            "the isolated reader limits their effect)"
+            if major in ("0", "1") else "",
+        )
 
     async def _async_update_data(self) -> list[Any]:
         start = time.monotonic()
@@ -1172,6 +1201,7 @@ class CombiPrecipCoordinator(DataUpdateCoordinator):
                 local.quality,
             )
         self.health.record_success(duration_ms=(time.monotonic() - start) * 1000)
+        self._log_reader_libraries_once()
         if self._diagnostics is not None:
             self._diagnostics.record(
                 source="combiprecip", event_type="poll_success",

@@ -19,8 +19,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-import voluptuous as vol
-import voluptuous_serialize
+import probatio as vol
 
 from swissweather_fusion import config_flow
 from swissweather_fusion.models import model_a
@@ -64,7 +63,7 @@ def test_every_validator_survives_home_assistant_serialisation():
     assert len(validators) >= 5, "discovery found suspiciously few validators"
     for name, validator in validators.items():
         try:
-            voluptuous_serialize.convert(
+            vol.to_field_list(
                 vol.Schema({vol.Optional("field"): validator})
             )
         except Exception as err:  # noqa: BLE001

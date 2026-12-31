@@ -175,6 +175,13 @@ def read(data: bytes):
             "root_what": _attrs(root_what, _ROOT_WHAT),
             "data_what": _attrs(data_what, _DATA_WHAT),
             "shape": [rows, cols],
+            # v0.4.2 (SWF-042-004): which libraries actually read the file.
+            # The HDF5 C library comes with whichever h5py build Home
+            # Assistant installed, so only this process knows it.
+            "libraries": {
+                "h5py": str(h5py.version.version),
+                "hdf5": str(h5py.version.hdf5_version),
+            },
         }
         values = np.asarray(raster[()], dtype="<f8")
     return header, values.tobytes()

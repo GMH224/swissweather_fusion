@@ -140,7 +140,9 @@ class WeatherWarning:
             return False
         if self.valid_from is None:
             return True
-        return moment >= self.valid_from - within
+        # Subtracting the two moments (rather than `valid_from - within`)
+        # cannot overflow on a nonsense date with a large window.
+        return self.valid_from - moment <= within
 
     def is_current(self, now: Optional[datetime] = None) -> bool:
         """Whether this warning is in force at `now`.

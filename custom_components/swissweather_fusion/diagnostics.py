@@ -303,6 +303,10 @@ async def async_get_config_entry_diagnostics(
         **_coordinator_scheduling_summary(model_b_coordinator),
         "current_probability": getattr(model_b_coordinator, "current_probability", None),
     }
+    # v0.4.2 (SWF-042-004): version strings only, nothing to redact.
+    internal_coordinators["radar_reader"] = getattr(
+        runtime.get("combiprecip_coordinator"), "reader_libraries", None
+    ) or {"note": "no radar file read yet"}
     blend_coordinator = runtime.get("blend_coordinator")
     internal_coordinators["blend"] = {
         **_coordinator_scheduling_summary(blend_coordinator),

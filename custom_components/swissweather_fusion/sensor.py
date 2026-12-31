@@ -1298,6 +1298,10 @@ class ConvectiveRiskSensor(_BaseSensor):
         }
 
 
+# Keeps the attribute well under the recorder's 16 KB limit.
+_MAX_UPCOMING_WARNINGS = 10
+
+
 class OfficialWarningSensor(_BaseSensor):
     """The active official severe-weather warning, if any.
 
@@ -1403,11 +1407,30 @@ class OfficialWarningSensor(_BaseSensor):
         upcoming = getattr(coordinator, "upcoming_warnings", None) or []
         not_yet_active = [w for w in upcoming if w not in all_warnings]
         attrs["has_next_warning"] = bool(not_yet_active)
+        attrs["upcoming_warning_count"] = len(not_yet_active)
         if not_yet_active:
-            soonest = min(
-                not_yet_active,
-                key=lambda w: w.valid_from or datetime.max.replace(tzinfo=timezone.utc),
+            # Soonest first; on the same start the more severe one leads.
+            not_yet_active.sort(
+                key=lambda w: (
+                    w.valid_from or datetime.max.replace(tzinfo=timezone.utc),
+                    -(w.priority or 0),
+                )
             )
+            soonest = not_yet_active[0]
+            # v0.4.2 (SWF-042-001): with no 6-hour limit any more, several
+            # announced warnings at once are normal (frost tonight, storm
+            # tomorrow). `next_warning_*` describes the soonest; this
+            # lists all of them, so a severe one behind it is not hidden.
+            attrs["upcoming_warnings"] = [
+                {
+                    "title": w.title,
+                    "level": w.level,
+                    "priority": w.priority,
+                    "valid_from": w.valid_from.isoformat() if w.valid_from else None,
+                    "valid_to": w.valid_to.isoformat() if w.valid_to else None,
+                }
+                for w in not_yet_active[:_MAX_UPCOMING_WARNINGS]
+            ]
             # v0.2.8 fix (SWF-028-001): flattened to top-level attributes,
             # ALONGSIDE the nested dict rather than instead of it.
             #

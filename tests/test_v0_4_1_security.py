@@ -379,7 +379,7 @@ def test_coordinator_uses_the_isolated_path_only():
 def test_manifest_requires_h5py_with_current_hdf5():
     manifest = json.loads((PKG / "manifest.json").read_text())
     assert "h5py>=3.16.0" in manifest["requirements"]
-    assert manifest["version"] == "0.4.1"
+    assert tuple(int(x) for x in manifest["version"].split(".")) >= (0, 4, 1)
 
 
 # ---------------------------------------------------------------------------

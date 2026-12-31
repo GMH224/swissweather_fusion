@@ -228,3 +228,28 @@ def _is_not_a_forecast(issued_at: Any, valid_at: Any) -> bool:
     if valid.tzinfo is None:
         valid = valid.replace(tzinfo=timezone.utc)
     return valid <= issued
+
+
+# v0.4.2 (SWF-042-002): site and model-grid elevation, in metres.
+#
+# Slightly wider than the manual override allowed in the config flow (-430 to
+# 9000), so no elevation an operator can enter is ever rejected here. A NaN or infinite elevation
+# from the provider used to be saved at setup and then turn every
+# Open-Meteo temperature into NaN through the lapse-rate correction; the
+# storage validator discarded those, so the source silently dropped out of
+# the temperature blend.
+ELEVATION_MIN_M = -500.0
+ELEVATION_MAX_M = 9000.0
+
+
+def valid_elevation_m(value: Any) -> Optional[float]:
+    """`value` as a finite, physically possible elevation, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or not ELEVATION_MIN_M <= number <= ELEVATION_MAX_M:
+        return None
+    return number

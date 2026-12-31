@@ -1,27 +1,23 @@
 """MeteoSwiss CombiPrecip radar precipitation client.
 
-**Read this before trusting this file.** Everything else in this project
-was verified against a real live response before being relied on (meteoblue
-via an actual test call, MeteoSwiss/Open-Meteo docs quoted directly, SRF's
-API shape from official documentation). This client is the one exception:
-I do not have network access to data.geo.admin.ch from the environment
-that built this, so the HDF5 group/dataset layout below is based on the
-ODIM_H5 format (the standard European weather radar HDF5 format used
-across the EUMETNET OPERA network, which MeteoSwiss participates in), not
-a downloaded file. Treat `_extract_value_at_point` especially as a
-best-effort starting point — verify the actual group names, the
-gain/offset/nodata attributes, and the nodata sentinel value against a
-real downloaded file before trusting the numbers this returns. This is
-flagged in DEVELOPER.md and the plan doc as the one piece of real
-verification work still outstanding.
+The file layout read here is the ODIM_H5 standard (the European weather
+radar HDF5 format, which MeteoSwiss uses):
 
-Coordinate handling is the one part of this file with higher confidence:
-WGS84 -> LV95 (EPSG:2056) is a standard, well-defined transform via pyproj,
-and reading the grid's actual geographic extent from the file's own
-metadata (rather than hardcoding assumed grid dimensions) means the pixel
-lookup should be correct even if some ODIM group names above turn out
-wrong — worth fixing incrementally against a real file rather than
-guessing further.
+  /where                 LL_lon, LL_lat, UR_lon, UR_lat, xsize, ysize
+  /dataset1/data1/data   the raster (ysize x xsize)
+  /dataset1/data1/what   gain, offset, nodata, undetect
+  /what                  date, time (scan validity)
+
+**Status: confirmed on real files (v0.4.2 correction).** Earlier versions of
+this text said the layout had never been checked against a downloaded file.
+That stopped being true long ago: a live installation has decoded real
+MeteoSwiss files every five minutes since September 2026, and the layout of
+a real file recorded on 26 Sep 2026 (float64 640 x 710, nodata NaN, undetect
++inf) is a test case, see
+test_real_combiprecip_layout_is_accepted_unchanged.
+
+Coordinates: WGS84 -> LV95 (EPSG:2056) via pyproj. The grid's extent is read
+from the file's own metadata rather than hardcoded.
 """
 from __future__ import annotations
 
@@ -590,13 +586,7 @@ def extract_values_at_points(
     — the expensive part (download + parse) happens once regardless of how
     many points are sampled from the resulting grid.
 
-    **Best-effort against the ODIM_H5 standard, not yet verified against a
-    real MeteoSwiss file** — see the module docstring. The structure
-    assumed here:
-      /where            attrs: LL_lon, LL_lat, UR_lon, UR_lat, xsize, ysize
-      /dataset1/data1/data       the 2D array (ysize x xsize)
-      /dataset1/data1/what      attrs: gain, offset, nodata, undetect
-      /what             attrs: date, time (scan validity)
+    See the module docstring for the layout.
     """
     # v0.4.1 (SWF-SEC-001): the file is parsed in an isolated child
     # process (clients/radar_hdf5_worker.py), never by libhdf5 inside Home
@@ -799,6 +789,8 @@ class CombiPrecipClient:
     ) -> None:
         self._session = session
         self._last_asset_quality: Optional[int] = None
+        # v0.4.2 (SWF-042-004): h5py/HDF5 versions the isolated reader used.
+        self.reader_libraries: Optional[dict[str, str]] = None
         self._points = build_sampling_points(
             latitude=latitude,
             longitude=longitude,
@@ -928,6 +920,12 @@ class CombiPrecipClient:
         The bytes now go to the worker over a pipe, so no temporary file
         is needed either.
         """
-        return extract_values_from_bytes(
-            data, points=self._points, quality=self._last_asset_quality
+        header, raster = _run_radar_worker(data)
+        libraries = header.get("libraries")
+        if isinstance(libraries, dict):
+            self.reader_libraries = {
+                key: str(libraries.get(key, "unknown"))[:32] for key in ("h5py", "hdf5")
+            }
+        return _extract_from_parts(
+            header, raster, points=self._points, quality=self._last_asset_quality
         )

@@ -40,11 +40,23 @@ def _install_homeassistant_stubs() -> None:
 
     core = _module("homeassistant.core")
     core.HomeAssistant = type("HomeAssistant", (), {})
+    core.callback = lambda func: func
+
+    loader = _module("homeassistant.loader")
+
+    async def _async_get_integration(hass, domain):
+        return types.SimpleNamespace(version="stub")
+
+    loader.async_get_integration = _async_get_integration
 
     config_entries = _module("homeassistant.config_entries")
     config_entries.ConfigEntry = type("ConfigEntry", (), {})
     config_entries.ConfigFlow = type("ConfigFlow", (), {"__init_subclass__": classmethod(lambda cls, **kw: None)})
     config_entries.OptionsFlow = type("OptionsFlow", (), {})
+    config_entries.OptionsFlowWithReload = type(
+        "OptionsFlowWithReload", (config_entries.OptionsFlow,), {}
+    )
+    config_entries.ConfigFlowResult = dict
 
     const = _module("homeassistant.const")
     const.Platform = type("Platform", (), {"WEATHER": "weather", "SENSOR": "sensor", "BINARY_SENSOR": "binary_sensor", "BUTTON": "button"})
@@ -63,8 +75,7 @@ def _install_homeassistant_stubs() -> None:
     )
     const.UnitOfPressure = type("UnitOfPressure", (), {"HPA": "hPa"})
 
-    data_entry_flow = _module("homeassistant.data_entry_flow")
-    data_entry_flow.FlowResult = dict
+    _module("homeassistant.data_entry_flow")
 
     helpers = _module("homeassistant.helpers")
     helpers.__path__ = []
@@ -196,47 +207,10 @@ def _install_homeassistant_stubs() -> None:
         "BinarySensorDeviceClass", (), {"PROBLEM": "problem", "SAFETY": "safety"}
     )
 
-    _install_voluptuous_stub_only_if_really_missing()
 
-
-def _install_voluptuous_stub_only_if_really_missing() -> None:
-    """v0.1.24 fix (INFRA-02): this stub used to be installed
-    unconditionally, shadowing the real, independently-installed
-    voluptuous package.
-
-    voluptuous is an ordinary PyPI dependency with ZERO Home Assistant
-    dependency of its own — unlike every other module stubbed above,
-    which genuinely cannot be imported without installing Home Assistant.
-    The stub only ever provided Schema/Required/Optional/Coerce, all as
-    no-op lambdas returning None, so every validator built with vol.All /
-    vol.Range / vol.Invalid (the v0.1.24 config-flow validation fixes)
-    would have silently evaluated to None under test while working
-    correctly in production — tests passing against validators that were
-    never actually executed.
-
-    Fixed by trying the real import first and falling back to the minimal
-    stub only if that genuinely fails, matching the exact pattern already
-    used correctly for `homeassistant` itself at the top of
-    _install_homeassistant_stubs().
-    """
-    try:
-        import voluptuous  # noqa: F401
-        return
-    except ImportError:
-        pass
-
-    mod = types.ModuleType("voluptuous")
-    sys.modules["voluptuous"] = mod
-    mod.Schema = lambda *a, **kw: None
-    mod.Required = lambda *a, **kw: None
-    mod.Optional = lambda *a, **kw: None
-    mod.Coerce = lambda *a, **kw: None
-    mod.All = lambda *a, **kw: None
-    mod.Range = lambda *a, **kw: None
-    mod.In = lambda *a, **kw: None
-    mod.Invalid = type("Invalid", (Exception,), {})
-
-
+# The validation library is NOT stubbed (INFRA-02): a stubbed validator
+# accepts everything, so its tests would prove nothing. Since v0.4.2 it is
+# probatio, Home Assistant's own successor to voluptuous.
 _install_homeassistant_stubs()
 
 sys.path.insert(

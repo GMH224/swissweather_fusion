@@ -18,9 +18,11 @@ from __future__ import annotations
 import math
 from typing import Any, Optional
 
-import voluptuous as vol
+# Home Assistant's validation library since 2026.9, same API as voluptuous.
+import probatio as vol
 from homeassistant import config_entries
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -187,7 +189,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -255,7 +257,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reconfigure(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Change coordinates and elevation for an existing installation.
 
         **v0.1.24 fix (P1-26).** Latitude and longitude were captured only
@@ -275,11 +277,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         silently stop that redaction from matching.
         """
         errors: dict[str, str] = {}
-        entry = self.hass.config_entries.async_get_entry(
-            self.context.get("entry_id", "")
-        )
-        if entry is None:
-            return self.async_abort(reason="unknown")
+        entry = self._get_reconfigure_entry()
 
         if user_input is not None:
             latitude = user_input[CONF_LATITUDE]
@@ -314,11 +312,16 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(
                     _location_unique_id(latitude, longitude)
                 )
-                self.hass.config_entries.async_update_entry(
-                    entry, data=new_data, unique_id=self.unique_id
+                # v0.4.2 (SWF-042-005): one call that updates, schedules
+                # exactly one reload and ends the flow. Before, the update
+                # also fired this integration's update listener, so the
+                # integration reloaded twice.
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=self.unique_id,
+                    data=new_data,
+                    reason="reconfigure_successful",
                 )
-                await self.hass.config_entries.async_reload(entry.entry_id)
-                return self.async_abort(reason="reconfigure_successful")
 
         current_override = entry.data.get(CONF_ELEVATION_OVERRIDE)
         schema = vol.Schema(
@@ -362,7 +365,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_station(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         if user_input is not None:
             self._data[CONF_STATION_TEMP_ENTITY] = user_input[CONF_STATION_TEMP_ENTITY]
             self._data[CONF_STATION_HUMIDITY_ENTITY] = user_input[
@@ -414,7 +417,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_credentials(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         if user_input is not None:
             self._data[CONF_SRF_CONSUMER_KEY] = user_input[CONF_SRF_CONSUMER_KEY]
             self._data[CONF_SRF_CONSUMER_SECRET] = user_input[CONF_SRF_CONSUMER_SECRET]
@@ -422,7 +425,12 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._data[CONF_METEONOMIQS_API_KEY] = user_input[CONF_METEONOMIQS_API_KEY]
             # Optional (v0.1.3) — free tier needs none of this at all.
             self._data[CONF_OPEN_METEO_API_KEY] = user_input.get(CONF_OPEN_METEO_API_KEY) or None
-            self._data[CONF_PURGE_DAYS] = DEFAULT_PURGE_DAYS
+            # v0.4.2 (SWF-042-007): what was entered. The form has asked for
+            # this since v0.1.24, but the answer was replaced by the
+            # default. 0 is a valid answer ("keep forever"), so no `or`.
+            self._data[CONF_PURGE_DAYS] = user_input.get(
+                CONF_PURGE_DAYS, DEFAULT_PURGE_DAYS
+            )
 
             return self.async_create_entry(
                 title="SwissWeather Fusion", data=self._data
@@ -461,7 +469,7 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(
         self, entry_data: dict[str, Any]
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Triggered when a credential is rotated (e.g. SRF consumer
         key/secret regenerated on their portal) — separate from the
         automatic 7-day bearer-token refresh, which needs no user action.
@@ -471,35 +479,32 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth_confirm(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             self._data[CONF_SRF_CONSUMER_KEY] = user_input[CONF_SRF_CONSUMER_KEY]
             self._data[CONF_SRF_CONSUMER_SECRET] = user_input[CONF_SRF_CONSUMER_SECRET]
-            existing_entry = self.hass.config_entries.async_get_entry(
-                self.context["entry_id"]
+            existing_entry = self._get_reauth_entry()
+            # v0.1.24 fix (P1-02): also clear any stale copy of these
+            # keys from entry.options.
+            #
+            # Every runtime credential is resolved options-first —
+            # options.get(KEY, data[KEY]) — so if the same key had
+            # ever been set through the options flow, that older value
+            # kept winning at runtime even after the UI reported
+            # "reauth successful". The user sees success, the
+            # integration keeps using the revoked credential, and
+            # nothing explains why. Unrelated option entries are
+            # preserved.
+            new_options = dict(existing_entry.options)
+            new_options.pop(CONF_SRF_CONSUMER_KEY, None)
+            new_options.pop(CONF_SRF_CONSUMER_SECRET, None)
+            return self.async_update_reload_and_abort(
+                existing_entry,
+                data=self._data,
+                options=new_options,
+                reason="reauth_successful",
             )
-            if existing_entry is not None:
-                # v0.1.24 fix (P1-02): also clear any stale copy of these
-                # keys from entry.options.
-                #
-                # Every runtime credential is resolved options-first —
-                # options.get(KEY, data[KEY]) — so if the same key had
-                # ever been set through the options flow, that older value
-                # kept winning at runtime even after the UI reported
-                # "reauth successful". The user sees success, the
-                # integration keeps using the revoked credential, and
-                # nothing explains why. Unrelated option entries are
-                # preserved.
-                new_options = dict(existing_entry.options)
-                new_options.pop(CONF_SRF_CONSUMER_KEY, None)
-                new_options.pop(CONF_SRF_CONSUMER_SECRET, None)
-                self.hass.config_entries.async_update_entry(
-                    existing_entry, data=self._data, options=new_options
-                )
-                await self.hass.config_entries.async_reload(existing_entry.entry_id)
-                return self.async_abort(reason="reauth_successful")
-            errors["base"] = "unknown"
 
         text_password = selector.TextSelector(
             selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
@@ -519,24 +524,28 @@ class SwissWeatherFusionConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     @staticmethod
+    @callback
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> "SwissWeatherFusionOptionsFlow":
-        return SwissWeatherFusionOptionsFlow(config_entry)
+        return SwissWeatherFusionOptionsFlow()
 
 
-class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
+class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlowWithReload):
     """Lets every field from setup be changed later, without reinstalling —
     poll intervals, purge window, and sensor selection specifically (plan
-    doc §6 requirement)."""
+    doc §6 requirement).
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._config_entry = config_entry
+    v0.4.2 (SWF-042-005): OptionsFlowWithReload reloads the integration
+    once when the saved options differ from the old ones. It replaces the
+    update listener this integration registered itself; Home Assistant is
+    phasing out listeners combined with reloads from a flow.
+    """
 
     async def async_step_init(
         self, user_input: Optional[dict[str, Any]] = None
-    ) -> FlowResult:
-        current = self._config_entry.options or {}
+    ) -> ConfigFlowResult:
+        current = self.config_entry.options or {}
         # v0.1.15: options-first, data-fallback — same pattern used for
         # every other field here — but note current.get(key, fallback)
         # correctly distinguishes "key present with value None" (the user
@@ -544,7 +553,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
         # through to entry.data), since dict.get only uses its fallback
         # when the key is absent, not when its value is None.
         current_elevation_override = current.get(
-            CONF_ELEVATION_OVERRIDE, self._config_entry.data.get(CONF_ELEVATION_OVERRIDE)
+            CONF_ELEVATION_OVERRIDE, self.config_entry.data.get(CONF_ELEVATION_OVERRIDE)
         )
 
         errors: dict[str, str] = {}
@@ -565,7 +574,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
                 CONF_OPEN_METEO_API_KEY,
             ):
                 if not result.get(key):
-                    existing = current.get(key, self._config_entry.data.get(key))
+                    existing = current.get(key, self.config_entry.data.get(key))
                     if existing:
                         result[key] = existing
                     else:
@@ -617,7 +626,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
                     CONF_STATION_TEMP_ENTITY,
                     default=current.get(
                         CONF_STATION_TEMP_ENTITY,
-                        self._config_entry.data.get(CONF_STATION_TEMP_ENTITY),
+                        self.config_entry.data.get(CONF_STATION_TEMP_ENTITY),
                     ),
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
@@ -626,7 +635,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
                     CONF_STATION_HUMIDITY_ENTITY,
                     default=current.get(
                         CONF_STATION_HUMIDITY_ENTITY,
-                        self._config_entry.data.get(CONF_STATION_HUMIDITY_ENTITY),
+                        self.config_entry.data.get(CONF_STATION_HUMIDITY_ENTITY),
                     ),
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", device_class="humidity")
@@ -635,7 +644,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
                     CONF_STATION_PRESSURE_ENTITY,
                     default=current.get(
                         CONF_STATION_PRESSURE_ENTITY,
-                        self._config_entry.data.get(CONF_STATION_PRESSURE_ENTITY),
+                        self.config_entry.data.get(CONF_STATION_PRESSURE_ENTITY),
                     ),
                 ): selector.EntitySelector(
                     # Same fix as the initial setup step — see there for
@@ -687,7 +696,7 @@ class SwissWeatherFusionOptionsFlow(config_entries.OptionsFlow):
                     CONF_STATION_PRESSURE_IS_SEA_LEVEL,
                     default=current.get(
                         CONF_STATION_PRESSURE_IS_SEA_LEVEL,
-                        self._config_entry.data.get(
+                        self.config_entry.data.get(
                             CONF_STATION_PRESSURE_IS_SEA_LEVEL,
                             DEFAULT_STATION_PRESSURE_IS_SEA_LEVEL,
                         ),

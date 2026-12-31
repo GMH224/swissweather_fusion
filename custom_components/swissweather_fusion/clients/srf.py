@@ -213,9 +213,14 @@ class CachedToken:
 
 
 def parse_token_response(payload: dict[str, Any]) -> str:
-    token = payload.get("access_token")
-    if not token:
-        raise ValueError(f"No access_token in SRF token response: {payload!r}")
+    # v0.4.2 (SWF-042-003): text only. Anything else (a number, a list)
+    # used to be accepted and sent as a malformed Authorization header. The
+    # error names the fields received, never their values: this payload is
+    # the one place a real token can be.
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        fields = sorted(map(str, payload)) if isinstance(payload, dict) else type(payload).__name__
+        raise ValueError(f"No access_token in SRF token response (received: {fields})")
     return token
 
 
